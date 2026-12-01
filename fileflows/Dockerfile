@@ -3,7 +3,7 @@
 # ============================================================================
 # SHARED BASE STAGE - Common build dependencies
 # ============================================================================
-FROM rust:1.100@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS rust
+FROM rust:1.100@sha256:a089a104fd16213868771886c1975112d67643045402da01cdce676090f1bd44 AS rust
 FROM docker.io/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS base
 
 ARG DEBIAN_FRONTEND=noninteractive
