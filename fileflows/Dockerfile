@@ -120,7 +120,7 @@ RUN git clone --depth 1 --branch ${WHISPER_VERSION} https://github.com/ggml-org/
     rm -rf /tmp/whisper.cpp
 
 # --- Stage: whisper model (independent of base; only needs a downloader) ---
-FROM docker.io/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS whisper-model
+FROM docker.io/alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS whisper-model
 ARG WHISPER_MODEL_SHA256=42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502
 ARG WHISPER_MODEL_URL=https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q8_0.bin
 RUN mkdir -p /opt/whisper/models && \
