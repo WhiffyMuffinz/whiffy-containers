@@ -19,7 +19,16 @@ ARG MINERU_VERSION=4.3.0
 RUN pip install --no-cache-dir "mineru[api]==${MINERU_VERSION}"
 
 
-ENV MINERU_MODEL_SOURCE=local
+ENV MINERU_MODEL_SOURCE=local \
+    ORT_DISABLE_TELEMETRY=1 \
+    MINERU_TELEMETRY_DISABLED=1
+
+RUN useradd --uid 568 --create-home --shell /usr/sbin/nologin mineru && \
+    mkdir /workspace && chown 568:568 /workspace
+
+WORKDIR /workspace
+
+USER 568
 
 EXPOSE 8000/tcp
 

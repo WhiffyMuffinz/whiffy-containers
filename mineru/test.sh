@@ -17,6 +17,15 @@ fail() {
 }
 
 echo -e "\n=== Mineru Smoke Tests ===\n"
+
+echo "[Rootless]"
+if [ "$(id -u)" -ne 0 ]; then
+  pass "container runs as non-root (uid $(id -u))"
+else
+  fail "container is running as root"
+  exit 1
+fi
+
 echo "Starting mineru-api in background..."
 mineru-api --host 127.0.0.1 --port 8765 &
 API_PID=$!
