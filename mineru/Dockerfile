@@ -3,7 +3,7 @@
 # weights in the image; the ONNX small models are mounted read-only at runtime.
 # Weights come from `mineru-models-download MinerU-4_models_onnx -s huggingface`.
 
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+FROM python:3.15-slim@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381
 
 LABEL org.opencontainers.image.source=https://github.com/whiffymuffinz/whiffy-containers
 
