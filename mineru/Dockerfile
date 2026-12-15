@@ -24,7 +24,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # renovate: datasource=pypi depName=mineru
-ARG MINERU_VERSION=4.3.0
+ARG MINERU_VERSION=4.4.0
 
 # Prune distributions a real parse never touches. Constraints cannot do this:
 # these are direct requirements of mineru, so the resolver reinstalls whatever
