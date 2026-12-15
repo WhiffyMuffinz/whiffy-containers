@@ -320,7 +320,7 @@ ENV PATH=/dotnet:/dotnet/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 ENV WHISPER_MODEL=/opt/whisper/models/ggml-medium-q8_0.bin
 
 # Copy application code from the appdata stage
-COPY --from=revenz/fileflows:26.11@sha256:4b95f37b83d35cbcca03784f65ace40ec4755c26266879e5048ceb29c3e1e3e2 /app /app
+COPY --from=revenz/fileflows:26.12@sha256:2a79946ec347e22371d11457044e9ed856efdafa5b5aaac09caf456f01ae94d3 /app /app
 
 # whisper-cli path is for the script to detect like it's from the dockermod
 RUN mkdir -p /app/common/whisper && \
