@@ -100,8 +100,7 @@ check_binary "ab-av1" "/usr/local/bin/ab-av1"
 check_binary "SvtAv1EncApp" "/usr/local/bin/SvtAv1EncApp"
 check_binary "av1an" "/usr/local/bin/av1an"
 check_binary "av-scenechange" "/usr/local/bin/av-scenechange"
-check_binary "whisper-cli" "/usr/local/bin/whisper-cli"
-check_binary "whisper-cli (common)" "/app/common/whisper/whisper-cli"
+check_binary "tracklang" "/usr/local/bin/tracklang"
 check_binary "vspipe" "/usr/local/bin/vspipe"
 check_binary "dotnet" "/dotnet/dotnet"
 
@@ -130,7 +129,7 @@ check_version "ffmpeg" ffmpeg -version
 check_version "ffmpeg-static" /opt/ffmpeg-static/bin/ffmpeg -version
 check_version "SvtAv1EncApp" SvtAv1EncApp --help
 check_version "av1an" av1an --version
-check_version "whisper-cli" whisper-cli --version
+check_version "tracklang" tracklang --version
 check_version "vspipe" vspipe --version
 
 # ============================================================================
@@ -191,20 +190,20 @@ else
   fail "av-scenechange" "detection failed"
 fi
 
-# whisper language detection (16kHz mono wav, GPU auto-select with CPU fallback)
+# tracklang language detection (single-chunk JSON report on the generated clip;
+# Vulkan via lavapipe when no GPU is present)
 WHISPER_MODEL="${WHISPER_MODEL:-/opt/whisper/models/ggml-medium-q8_0.bin}"
-ffmpeg -v error -i "$WORKDIR/test.mp4" -ar 16000 -ac 1 -y "$WORKDIR/tone.wav"
-whisper_out=$(timeout 180 whisper-cli -m "$WHISPER_MODEL" -dl "$WORKDIR/tone.wav" 2>&1)
-whisper_rc=$?
-if [ "$whisper_rc" -eq 0 ]; then
-  if echo "$whisper_out" | grep -q "auto-detected language: [a-z]"; then
-    detected=$(echo "$whisper_out" | grep -o "auto-detected language: [a-z]*" | head -1 | awk '{print $NF}')
-    pass "whisper language detection (${detected})"
+tracklang_out=$(timeout 240 tracklang -m "$WHISPER_MODEL" -f json -q --max-chunks 1 "$WORKDIR/test.mp4" 2>&1)
+tracklang_rc=$?
+if [ "$tracklang_rc" -eq 0 ]; then
+  if echo "$tracklang_out" | grep -q '"tracks"'; then
+    detected=$(echo "$tracklang_out" | grep -o '"language": "[a-z]*"' | head -1 | sed 's/.*": "//;s/"//')
+    pass "tracklang language detection (${detected:-unknown})"
   else
-    fail "whisper language detection" "no 'auto-detected language' in output"
+    fail "tracklang language detection" "no \"tracks\" in JSON output"
   fi
 else
-  fail "whisper language detection" "exit code $whisper_rc"
+  fail "tracklang language detection" "exit code $tracklang_rc: $(echo "$tracklang_out" | tail -1)"
 fi
 
 # ============================================================================

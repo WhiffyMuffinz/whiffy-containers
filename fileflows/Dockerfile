@@ -9,11 +9,12 @@ FROM docker.io/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a278477
 ARG DEBIAN_FRONTEND=noninteractive
 
 # Install common build dependencies (shared across all builder stages)
+# libclang-dev is needed by tracklang: whisper-rs-sys runs bindgen, which requires libclang's devel symlink.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && \
     apt-get install -y sudo tzdata wget ca-certificates gnupg curl tar xz-utils zstd libssl-dev apt-transport-https openssl locales libfontconfig1 libfreetype6 pciutils vainfo git cmake llvm \
-    build-essential autoconf automake libtool pkg-config nasm meson ninja-build python3-dev python3-venv python3-setuptools python3-pip libvulkan1 libvulkan-dev mesa-vulkan-drivers spirv-headers glslc libavformat-dev libavfilter-dev libavdevice-dev libavcodec-dev libswscale-dev libxxhash-dev clang libffms2-dev
+    build-essential autoconf automake libtool pkg-config nasm meson ninja-build python3-dev python3-venv python3-setuptools python3-pip libvulkan1 libvulkan-dev mesa-vulkan-drivers spirv-headers glslc libavformat-dev libavfilter-dev libavdevice-dev libavcodec-dev libswscale-dev libxxhash-dev clang libclang-dev libffms2-dev
 
 ENV PKG_CONFIG_PATH="/usr/local/lib/pkgconfig"
 ENV CFLAGS="-O3 -march=x86-64-v3"
@@ -107,19 +108,21 @@ RUN git clone --depth 1 --branch ${SVT_VERSION} https://gitlab.com/AOMediaCodec/
     if [ -f /tmp/svt-av1/Bin/Release/SvtAv1EncApp ]; then cp /tmp/svt-av1/Bin/Release/SvtAv1EncApp /usr/local/bin/ && strip --strip-all /usr/local/bin/SvtAv1EncApp; fi && \
     rm -rf /tmp/svt-av1
 
-# --- Stage: whisper.cpp (Vulkan) ---
-FROM base AS whisper-cpp
-# renovate: datasource=github-tags depName=ggml-org/whisper.cpp versioning=semver
-ARG WHISPER_VERSION=v1.9.6
-RUN git clone --depth 1 --branch ${WHISPER_VERSION} https://github.com/ggml-org/whisper.cpp /tmp/whisper.cpp && \
-    cd /tmp/whisper.cpp && \
-    cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_VULKAN=ON -DWHISPER_BUILD_EXAMPLES=ON -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_IS_DEV=OFF -DBUILD_SHARED_LIBS=OFF && \
-    cmake --build build --target whisper-cli -j$(nproc) && \
-    install -m 0755 build/bin/whisper-cli /usr/local/bin/whisper-cli && \
-    strip --strip-all /usr/local/bin/whisper-cli && \
-    rm -rf /tmp/whisper.cpp
+# --- Stage: tracklang (Rust; system FFmpeg dev libs + whisper.cpp with Vulkan) ---
+FROM base AS tracklang
+# renovate: datasource=github-tags depName=WhiffyMuffinz/tracklang versioning=semver
+ARG TRACKLANG_VERSION=v0.2.0
+RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,target=/root/.cargo/git,sharing=locked \
+    --mount=type=cache,target=/root/.cache/sccache,sharing=locked \
+    git clone --depth 1 --branch ${TRACKLANG_VERSION} https://github.com/WhiffyMuffinz/tracklang.git /tmp/tracklang && \
+    cd /tmp/tracklang && \
+    cargo build --release -p tracklang --features vulkan && \
+    install -m 0755 target/release/tracklang /usr/local/bin/tracklang && \
+    strip --strip-all /usr/local/bin/tracklang && \
+    rm -rf /tmp/tracklang
 
-# --- Stage: whisper model (independent of base; only needs a downloader) ---
+# --- Stage: whisper model (independent of base; only needs a downloader; used by tracklang) ---
 FROM docker.io/alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS whisper-model
 ARG WHISPER_MODEL_SHA256=42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502
 ARG WHISPER_MODEL_URL=https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q8_0.bin
@@ -263,7 +266,7 @@ COPY --from=dovi-tool /usr/local/bin/dovi_tool /usr/local/bin/dovi_tool
 COPY --from=svt-av1 /usr/local/bin/SvtAv1EncApp /usr/local/bin/SvtAv1EncApp
 COPY --from=av1an /usr/local/bin/av1an /usr/local/bin/av1an
 COPY --from=av-scenechange /usr/local/bin/av-scenechange /usr/local/bin/av-scenechange
-COPY --from=whisper-cpp /usr/local/bin/whisper-cli /usr/local/bin/whisper-cli
+COPY --from=tracklang /usr/local/bin/tracklang /usr/local/bin/tracklang
 COPY --from=whisper-model /opt/whisper /opt/whisper
 COPY --from=vapoursynth /usr/local/bin/vspipe /usr/local/bin/vspipe
 COPY --from=vapoursynth /usr/local/bin/vapoursynth /usr/local/bin/vapoursynth
@@ -316,15 +319,11 @@ ENV DOTNET_CLI_TELEMETRY_OPTOUT=true
 ENV VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/local/lib/vapoursynth
 # Add BtbN FFmpeg to PATH (after /usr/local/bin so Jellyfin version is default)
 ENV PATH=/dotnet:/dotnet/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/ffmpeg-static/bin
-# Default whisper.cpp model (language detection)
+# Default whisper model for tracklang (language detection)
 ENV WHISPER_MODEL=/opt/whisper/models/ggml-medium-q8_0.bin
 
 # Copy application code from the appdata stage
 COPY --from=revenz/fileflows:26.12@sha256:f80cdc5cfcea81a635f90ac083424ef2b2acabd93f6b6c6c70b36eaab3d56d91 /app /app
-
-# whisper-cli path is for the script to detect like it's from the dockermod
-RUN mkdir -p /app/common/whisper && \
-    ln -s /usr/local/bin/whisper-cli /app/common/whisper/whisper-cli
 
 # makes entrypoint create a homedir for the fileflows user so dotnet can create its mutex or something
 RUN sed -i 's/useradd -r -u/useradd -r -m -u/' /app/docker-entrypoint.sh

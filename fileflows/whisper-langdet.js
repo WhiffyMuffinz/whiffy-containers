@@ -1,18 +1,18 @@
 /**
- * @description Detects the spoken language of every audio track using whisper-cli (language detection only, no transcription). For each track, N short samples are cut from the middle of the media (skipping intros/credits), each is run through whisper's language detector, and the results are combined with a confidence-weighted vote. The winning language is written to the FFmpeg Builder model as an ISO 639-2/T code (eng, fra, deu...). Silent samples are skipped. Must be used inside an FFmpeg Builder flow, after "FFmpeg Builder: Start" and before the Executor.
- * @param {string} WhisperCli Optional path to the whisper-cli binary. Blank = use a "whisper-cli" Tool if configured, else "whisper-cli" from PATH
+ * @description Detects the spoken language of every audio track using tracklang (whisper-rs, language detection only, no transcription). One tracklang process decodes and samples all qualifying tracks in a single pass; tracklang combines per-chunk results with a confidence-weighted vote, and the winning language is written to the FFmpeg Builder model as an ISO 639-2/T code (eng, fra, deu...). Silent chunks are skipped by tracklang. A confidence gate (MinConfidence) is re-applied here from the reported per-language vote weights. Must be used inside an FFmpeg Builder flow, after "FFmpeg Builder: Start" and before the Executor.
+ * @param {string} Tracklang Optional path to the tracklang binary. Blank = use a "tracklang" Tool if configured, else "tracklang" from PATH
  * @param {string} ModelPath Path to the whisper ggml model. Blank = /opt/whisper/models/ggml-medium-q8_0.bin
  * @param {int} SampleCount Max samples per track (default 5)
- * @param {int} SampleSeconds Length of each sample in seconds (default 30, whisper only looks at the first 30s anyway)
+ * @param {int} SampleSeconds Length of each sample in seconds (default 30, whisper only looks at the first 30s anyway; min 5)
  * @param {int} SkipEdgePercent Percent of the duration to skip at the start and end when sampling (default 20, max 45)
  * @param {int} MinConfidence Minimum confidence (0-100) required to apply a result. Confidence = winning weighted votes / usable samples. 0 = always apply
  * @param {int} SilenceThresholdDb Samples with a mean volume below this (dB) are skipped as silent. 0 = default of -55
- * @param {int} Threads Threads for whisper-cli (-t). 0 = whisper default
+ * @param {int} Threads Threads for tracklang inference (--threads). 0 = tracklang default
  * @param {bool} OnlyUndefined Only process tracks with a blank/und language. If off, every audio track is checked and overwritten
  * @output Language was detected and updated for one or more audio tracks
  * @output No tracks were updated (nothing qualified, detection failed, or confidence was too low)
  */
-function Script(WhisperCli, ModelPath, SampleCount, SampleSeconds, SkipEdgePercent, MinConfidence, SilenceThresholdDb, Threads, OnlyUndefined)
+function Script(Tracklang, ModelPath, SampleCount, SampleSeconds, SkipEdgePercent, MinConfidence, SilenceThresholdDb, Threads, OnlyUndefined)
 {
     let model = Variables.FfmpegBuilderModel;
     if (!model)
@@ -56,10 +56,15 @@ function Script(WhisperCli, ModelPath, SampleCount, SampleSeconds, SkipEdgePerce
         try { if (typeof Flow.GetToolExecutablePath === 'function') { let p = Flow.GetToolExecutablePath(name); if (p) return p; } } catch (e) {}
         return fallback;
     }
-    let ffmpeg = getToolPath('ffmpeg', 'ffmpeg');
-    let ffprobe = getToolPath('ffprobe', 'ffprobe');
-    let whisper = ('' + (WhisperCli || '')).trim();
-    if (!whisper) whisper = getToolPath('whisper-cli', 'whisper-cli');
+    let tracklang = ('' + (Tracklang || '')).trim();
+    if (!tracklang) tracklang = getToolPath('tracklang', 'tracklang');
+
+    let inputFile = Flow.WorkingFile;
+    if (!inputFile)
+    {
+        Logger.ELog('No WorkingFile set, this script must be used inside a FFmpeg Builder flow');
+        return -1;
+    }
 
     // ---------- whisper (ISO 639-1) -> ISO 639-2/T ----------
     let LANG = {
@@ -75,135 +80,8 @@ function Script(WhisperCli, ModelPath, SampleCount, SampleSeconds, SkipEdgePerce
         mg:'mlg', as:'asm', tt:'tat', haw:'haw', ln:'lin', ha:'hau', ba:'bak', jw:'jav', su:'sun', yue:'yue'
     };
 
-    // ---------- helpers ----------
-    function combinedOutput(proc)
-    {
-        return ('' + (proc.standardOutput || '')) + '\n' + ('' + (proc.standardError || ''));
-    }
-
-    function safeDelete(path)
-    {
-        try { if (System.IO.File.Exists(path)) System.IO.File.Delete(path); } catch (e) {}
-    }
-
-    // Coerce whatever FileFlows hands back (number, numeric string, "hh:mm:ss", TimeSpan) into seconds. 0 = unknown.
-    function toSeconds(v)
-    {
-        if (v === undefined || v === null) return 0;
-        if (typeof v === 'number') return (isFinite(v) && v > 0) ? v : 0;
-        try
-        {
-            if (v.TotalSeconds !== undefined)
-            {
-                let ts = Number(v.TotalSeconds);
-                if (isFinite(ts) && ts > 0) return ts;
-            }
-        }
-        catch (e) {}
-        let s = ('' + v).trim();
-        let m = /^(?:(\d+)\.)?(\d+):(\d{2}):(\d{2}(?:\.\d+)?)$/.exec(s);   // [d.]hh:mm:ss[.fff]
-        if (m)
-            return (m[1] ? parseInt(m[1], 10) * 86400 : 0) + parseInt(m[2], 10) * 3600 + parseInt(m[3], 10) * 60 + parseFloat(m[4]);
-        let n = parseFloat(s);
-        return (isFinite(n) && n > 0) ? n : 0;
-    }
-
-    // Last resort: ask ffprobe for the container duration (cached).
-    let probedDuration = null;
-    function probeDuration(file)
-    {
-        if (probedDuration !== null) return probedDuration;
-        probedDuration = 0;
-        try
-        {
-            let proc = Flow.Execute({ command: ffprobe, argumentList: [ '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', file ] });
-            if (proc.exitCode === 0)
-                probedDuration = toSeconds(('' + (proc.standardOutput || '')).trim().split('\n')[0]);
-        }
-        catch (e) { Logger.WLog('ffprobe duration lookup failed: ' + e); }
-        return probedDuration;
-    }
-
-    // Evenly spaced sample start offsets (seconds) across the middle of the media.
-    function planSamples(duration)
-    {
-        if (!isFinite(duration) || duration <= sampleSeconds)
-            return [0];
-
-        let start = duration * edgePct / 100;
-        let end = duration - start;
-        let region = end - start;
-        if (region < sampleSeconds)
-        {
-            start = 0;
-            end = duration;
-            region = duration;
-        }
-
-        let n = Math.min(sampleCount, Math.max(1, Math.floor(region / sampleSeconds)));
-        if (!isFinite(n) || n < 1) return [0];
-        let slot = region / n;
-        let offsets = [];
-        for (let i = 0; i < n; i++)
-        {
-            let ss = start + slot * (i + 0.5) - sampleSeconds / 2;
-            if (ss > duration - sampleSeconds) ss = duration - sampleSeconds;
-            if (ss < 0) ss = 0;
-            offsets.push(ss);
-        }
-        return offsets;
-    }
-
-    // Extract one 16 kHz mono wav sample. Returns mean volume in dB (or null if unknown), -1000 on failure.
-    function extractSample(inputFile, streamIndex, ss, wavPath)
-    {
-        let args = [ '-hide_banner', '-nostats', '-loglevel', 'info', '-y',
-            '-ss', ss.toFixed(2), '-t', '' + sampleSeconds,
-            '-i', inputFile,
-            '-map', '0:' + streamIndex,
-            '-vn', '-sn', '-dn',
-            '-af', 'volumedetect',
-            '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
-            wavPath ];
-        let proc = Flow.Execute({ command: ffmpeg, argumentList: args });
-        if (proc.exitCode !== 0 || !System.IO.File.Exists(wavPath))
-        {
-            Logger.WLog('ffmpeg sample extraction failed (exit ' + proc.exitCode + ') at ' + ss.toFixed(0) + 's: ' + ('' + (proc.standardError || '')).slice(-300));
-            return -1000;
-        }
-        let m = /mean_volume:\s*(-?[0-9.]+|-inf)\s*dB/i.exec(combinedOutput(proc));
-        if (!m) return null;
-        if (m[1] === '-inf') return -200;
-        return parseFloat(m[1]);
-    }
-
-    // Run whisper-cli language detection on a wav. Returns { lang, p } or null.
-    function detectLanguage(wavPath)
-    {
-        let args = [ '-m', modelPath, '-f', wavPath, '-dl' ];
-        if (threads > 0) args.push('-t', '' + threads);
-        let proc = Flow.Execute({ command: whisper, argumentList: args });
-        let text = combinedOutput(proc);
-        let m = /auto-detected language:\s*([a-z]{2,3})\s*\(p\s*=\s*([0-9.]+)\)/i.exec(text);
-        if (!m)
-        {
-            Logger.WLog('whisper-cli gave no language result (exit ' + proc.exitCode + '): ' + text.slice(-400));
-            return null;
-        }
-        return { lang: m[1].toLowerCase(), p: parseFloat(m[2]) };
-    }
-
-    // ---------- main loop ----------
-    let inputFile = Flow.WorkingFile;
-    let workDir = Flow.TempPath + '/whisper-lang-' + Flow.NewGuid();
-    Flow.CreateDirectoryIfNotExists(workDir);
-
-    let videoDuration = 0;
-    if (model.VideoInfo && model.VideoInfo.VideoStreams && model.VideoInfo.VideoStreams.length > 0)
-        videoDuration = toSeconds(model.VideoInfo.VideoStreams[0].Duration);
-
-    let updated = 0;
-
+    // ---------- qualifying tracks ----------
+    let qualified = [];
     for (let t = 0; t < model.AudioStreams.length; t++)
     {
         let track = model.AudioStreams[t];
@@ -229,109 +107,153 @@ function Script(WhisperCli, ModelPath, SampleCount, SampleSeconds, SkipEdgePerce
             continue;
         }
 
-        let rawDuration = src ? src.Duration : undefined;
-        let duration = toSeconds(rawDuration);
-        let durationSource = 'audio stream';
-        if (duration <= 0)
+        qualified.push({ track: track, streamIndex: streamIndex, label: label, existing: existing });
+    }
+
+    if (qualified.length === 0)
+    {
+        Logger.ILog('No audio tracks qualify for language detection');
+        return 2;
+    }
+
+    // ---------- one tracklang pass over all qualifying tracks ----------
+    // --min-confidence 0: tracklang keeps every analyzed chunk in the vote; the
+    // script-side MinConfidence gate below re-applies the old threshold on the
+    // winner's share of votes, exactly like the retired per-sample script.
+    let args = [ '-m', modelPath, '--format', 'json', '--min-confidence', '0',
+        '-c', '' + sampleCount,
+        '--chunk-seconds', '' + sampleSeconds,
+        '--skip-edge-percent', '' + edgePct,
+        '--silence-db', '' + silenceDb ];
+    if (threads > 0) args.push('--threads', '' + threads);
+    for (let i = 0; i < qualified.length; i++)
+        args.push('--track', 's:' + qualified[i].streamIndex);
+    args.push(inputFile);
+
+    let proc;
+    try
+    {
+        proc = Flow.Execute({ command: tracklang, argumentList: args });
+    }
+    catch (e)
+    {
+        Logger.ELog('tracklang could not be started (' + tracklang + '): ' + e);
+        return -1;
+    }
+    if (!proc || proc.exitCode !== 0)
+    {
+        let tail = proc ? ('' + (proc.standardError || proc.standardOutput || '')).slice(-400) : 'no result';
+        Logger.ELog('tracklang failed (exit ' + (proc ? proc.exitCode : '?') + '): ' + tail);
+        return -1;
+    }
+
+    let report;
+    try
+    {
+        let out = '' + (proc.standardOutput || '');
+        let first = out.indexOf('{');
+        let last = out.lastIndexOf('}');
+        if (first === -1 || last <= first) throw new Error('no JSON object in output');
+        report = JSON.parse(out.slice(first, last + 1));
+    }
+    catch (e)
+    {
+        Logger.ELog('could not parse tracklang JSON report: ' + e);
+        return -1;
+    }
+    if (!report || !report.tracks || !report.tracks.length)
+    {
+        Logger.ELog('tracklang report has no tracks');
+        return -1;
+    }
+
+    let reportByStream = {};
+    for (let i = 0; i < report.tracks.length; i++)
+    {
+        let rt = report.tracks[i];
+        if (rt && rt.stream_index !== undefined && rt.stream_index !== null)
+            reportByStream['' + rt.stream_index] = rt;
+    }
+
+    // ---------- apply results ----------
+    let updated = 0;
+
+    for (let i = 0; i < qualified.length; i++)
+    {
+        let q = qualified[i];
+        let rt = reportByStream['' + q.streamIndex];
+        if (!rt)
         {
-            duration = videoDuration;
-            durationSource = 'video stream';
-        }
-        if (duration <= 0)
-        {
-            duration = probeDuration(inputFile);
-            durationSource = 'ffprobe';
-        }
-        if (duration <= 0)
-        {
-            Logger.WLog(label + ': could not determine duration (raw audio Duration: ' + typeof rawDuration + ' "' + rawDuration + '"), sampling from the start only');
-            durationSource = 'unknown';
-        }
-
-        let offsets = planSamples(duration);
-        if (offsets.length === 0)
-            offsets = [0];
-        Logger.ILog(label + ': existing language "' + (existing || 'none') + '", duration ' + Math.round(duration) + 's (' + durationSource + '), ' + offsets.length + ' sample(s) of ' + sampleSeconds + 's');
-
-        let scores = {};
-        let usable = 0;
-
-        for (let s = 0; s < offsets.length; s++)
-        {
-            let wav = workDir + '/a' + t + '_s' + s + '.wav';
-            try
-            {
-                let vol = extractSample(inputFile, streamIndex, offsets[s], wav);
-                if (vol === -1000)
-                    continue;
-                if (vol !== null && vol < silenceDb)
-                {
-                    Logger.ILog('  sample ' + (s + 1) + ' @' + offsets[s].toFixed(0) + 's: silent (' + vol + ' dB), skipped');
-                    continue;
-                }
-
-                let res = detectLanguage(wav);
-                if (!res)
-                    continue;
-
-                Logger.ILog('  sample ' + (s + 1) + ' @' + offsets[s].toFixed(0) + 's: ' + res.lang + ' (p=' + res.p.toFixed(3) + ')');
-                scores[res.lang] = (scores[res.lang] || 0) + res.p;
-                usable++;
-            }
-            catch (err)
-            {
-                Logger.WLog('  sample ' + (s + 1) + ' failed: ' + err);
-            }
-            finally
-            {
-                safeDelete(wav);
-            }
-        }
-
-        if (usable === 0)
-        {
-            Logger.WLog(label + ': no usable samples, leaving language unchanged');
+            Logger.WLog(q.label + ': tracklang report has no entry for this stream, leaving language unchanged');
             continue;
         }
 
-        let winner = null;
-        let tally = [];
-        for (let lang in scores)
+        let analyzed = (rt.chunks_analyzed !== undefined) ? rt.chunks_analyzed : 0;
+        let skipped = (rt.chunks_skipped !== undefined) ? rt.chunks_skipped : 0;
+        let failed = (rt.chunks_failed !== undefined) ? rt.chunks_failed : 0;
+        let votes = (rt.n_votes !== undefined) ? rt.n_votes : 0;
+
+        let winner = rt.language ? ('' + rt.language).toLowerCase() : '';
+        if (!winner || votes <= 0)
         {
-            tally.push(lang + '=' + scores[lang].toFixed(2));
-            if (winner === null || scores[lang] > scores[winner])
-                winner = lang;
+            Logger.WLog(q.label + ': no usable samples (' + analyzed + ' analyzed, ' + skipped + ' silent, ' + failed + ' failed), leaving language unchanged');
+            continue;
         }
-        let confidence = scores[winner] / usable;   // 0..1
-        Logger.ILog(label + ': weighted votes [' + tally.join(', ') + '] over ' + usable + ' sample(s) -> ' + winner + ' (confidence ' + Math.round(confidence * 100) + '%)');
+
+        // Confidence = winner's weighted votes over usable samples (0..1), same
+        // formula as the retired script; recompute here because tracklang's own
+        // track_confidence uses a different normalisation.
+        let weight = null;
+        let scores = rt.scores || [];
+        for (let s = 0; s < scores.length; s++)
+        {
+            let pair = scores[s];
+            if (pair && pair.length === 2 && ('' + pair[0]).toLowerCase() === winner)
+            {
+                weight = parseFloat(pair[1]);
+                break;
+            }
+        }
+        if (weight === null || isNaN(weight))
+        {
+            Logger.WLog(q.label + ': winner "' + winner + '" has no vote weight in the report, leaving language unchanged');
+            continue;
+        }
+        let confidence = weight / votes;
+        let tally = [];
+        for (let s = 0; s < scores.length; s++)
+        {
+            let pair = scores[s];
+            if (pair && pair.length === 2)
+                tally.push(('' + pair[0]).toLowerCase() + '=' + parseFloat(pair[1]).toFixed(2));
+        }
+        Logger.ILog(q.label + ': ' + analyzed + ' sample(s) analyzed, ' + skipped + ' silent, ' + failed + ' failed; weighted votes [' + tally.join(', ') + '] -> ' + winner + ' (confidence ' + Math.round(confidence * 100) + '%)');
 
         if (confidence * 100 < minConfidence)
         {
-            Logger.WLog(label + ': confidence below ' + minConfidence + '%, leaving language unchanged');
+            Logger.WLog(q.label + ': confidence below ' + minConfidence + '%, leaving language unchanged');
             continue;
         }
 
         let code = LANG[winner];
         if (!code)
         {
-            Logger.WLog(label + ': no ISO 639-2 mapping for whisper code "' + winner + '", leaving language unchanged');
+            Logger.WLog(q.label + ': no ISO 639-2 mapping for whisper code "' + winner + '", leaving language unchanged');
             continue;
         }
 
-        if (existing !== code)
+        if (q.existing !== code)
         {
-            Logger.ILog(label + ': language "' + (existing || 'none') + '" -> "' + code + '"');
-            track.Language = code;
-            track.ForcedChange = true;
+            Logger.ILog(q.label + ': language "' + (q.existing || 'none') + '" -> "' + code + '"');
+            q.track.Language = code;
+            q.track.ForcedChange = true;
             updated++;
         }
         else
         {
-            Logger.ILog(label + ': language already "' + code + '"');
+            Logger.ILog(q.label + ': language already "' + code + '"');
         }
     }
-
-    try { System.IO.Directory.Delete(workDir, true); } catch (e) {}
 
     if (updated === 0)
     {
