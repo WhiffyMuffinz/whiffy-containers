@@ -9,11 +9,12 @@ FROM docker.io/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a278477
 ARG DEBIAN_FRONTEND=noninteractive
 
 # Install common build dependencies (shared across all builder stages)
+# libclang-dev is needed by tracklang: whisper-rs-sys runs bindgen, which requires libclang's devel symlink.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && \
     apt-get install -y sudo tzdata wget ca-certificates gnupg curl tar xz-utils zstd libssl-dev apt-transport-https openssl locales libfontconfig1 libfreetype6 pciutils vainfo git cmake llvm \
-    build-essential autoconf automake libtool pkg-config nasm meson ninja-build python3-dev python3-venv python3-setuptools python3-pip libvulkan1 libvulkan-dev mesa-vulkan-drivers spirv-headers glslc libavformat-dev libavfilter-dev libavdevice-dev libavcodec-dev libswscale-dev libxxhash-dev clang libffms2-dev
+    build-essential autoconf automake libtool pkg-config nasm meson ninja-build python3-dev python3-venv python3-setuptools python3-pip libvulkan1 libvulkan-dev mesa-vulkan-drivers spirv-headers glslc libavformat-dev libavfilter-dev libavdevice-dev libavcodec-dev libswscale-dev libxxhash-dev clang libclang-dev libffms2-dev
 
 ENV PKG_CONFIG_PATH="/usr/local/lib/pkgconfig"
 ENV CFLAGS="-O3 -march=x86-64-v3"
@@ -111,12 +112,6 @@ RUN git clone --depth 1 --branch ${SVT_VERSION} https://gitlab.com/AOMediaCodec/
 FROM base AS tracklang
 # renovate: datasource=github-tags depName=WhiffyMuffinz/tracklang versioning=semver
 ARG TRACKLANG_VERSION=v0.2.0
-# whisper-rs-sys runs bindgen, which needs libclang's devel symlink.
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
-    apt-get update && \
-    apt-get install -y libclang-dev && \
-    ldconfig
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
     --mount=type=cache,target=/root/.cache/sccache,sharing=locked \
