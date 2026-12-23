@@ -111,7 +111,12 @@ RUN git clone --depth 1 --branch ${SVT_VERSION} https://gitlab.com/AOMediaCodec/
 # --- Stage: tracklang (Rust; system FFmpeg dev libs + whisper.cpp with Vulkan) ---
 FROM base AS tracklang
 # renovate: datasource=github-tags depName=WhiffyMuffinz/tracklang versioning=semver
-ARG TRACKLANG_VERSION=v0.2.0
+ARG TRACKLANG_VERSION=v0.3.0
+# Vendored ggml (via whisper-rs-sys) defaults GGML_NATIVE=ON, which compiles
+# ggml-cpu with bare -march=native and bakes the BUILD HOST's ISA into the
+# image (built on AVX-512 hosts -> SIGILL on e.g. Zen2). OFF makes ggml-cpu
+# use explicit, host-independent feature flags (AVX2-class).
+ENV GGML_NATIVE=OFF
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
     --mount=type=cache,target=/root/.cache/sccache,sharing=locked \

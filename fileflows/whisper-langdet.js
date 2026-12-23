@@ -123,8 +123,10 @@ function Script(Tracklang, ModelPath, SampleCount, SampleSeconds, SkipEdgePercen
     let args = [ '-m', modelPath, '--format', 'json', '--min-confidence', '0',
         '-c', '' + sampleCount,
         '--chunk-seconds', '' + sampleSeconds,
-        '--skip-edge-percent', '' + edgePct,
-        '--silence-db', '' + silenceDb ];
+        '--skip-edge-percent', '' + edgePct ];
+    // Single --silence-db=<n> argument: older tracklang clap builds reject the
+    // spaced form because a bare "-55" token looks like a flag.
+    args.push(`--silence-db=${silenceDb}`);
     if (threads > 0) args.push('--threads', '' + threads);
     for (let i = 0; i < qualified.length; i++)
         args.push('--track', 's:' + qualified[i].streamIndex);
