@@ -328,7 +328,7 @@ ENV PATH=/dotnet:/dotnet/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 ENV WHISPER_MODEL=/opt/whisper/models/ggml-medium-q8_0.bin
 
 # Copy application code from the appdata stage
-COPY --from=revenz/fileflows:26.12@sha256:13f9515294807a7c5bb715ed5dc83040086d97ab9952b0ee04996e9864526d55 /app /app
+COPY --from=revenz/fileflows:26.12@sha256:cd4b2126f0467091bfea64523833ccab097bffd1678b998d516a505332847530 /app /app
 
 # makes entrypoint create a homedir for the fileflows user so dotnet can create its mutex or something
 RUN sed -i 's/useradd -r -u/useradd -r -m -u/' /app/docker-entrypoint.sh
