@@ -140,7 +140,7 @@ RUN mkdir -p /opt/whisper/models && \
 # --- Stage: av-scenechange ---
 FROM base AS av-scenechange
 # renovate: datasource=github-releases depName=rust-av/av-scenechange versioning=semver-coerced
-ARG AV_SCENECHANGE_VERSION=v0.24.1
+ARG AV_SCENECHANGE_VERSION=v0.25.1
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
     --mount=type=cache,target=/root/.cache/sccache,sharing=locked \
